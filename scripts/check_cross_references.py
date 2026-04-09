@@ -61,8 +61,9 @@ def strip_code_blocks(content: str) -> str:
 
 def main() -> int:
     errors: list[str] = []
+    md_files = list(iter_md_files())
 
-    for file_path in iter_md_files():
+    for file_path in md_files:
         content = file_path.read_text(encoding="utf-8")
         # Strip code blocks before scanning for links/anchors to avoid false positives
         # from documentation examples inside code fences.
@@ -91,12 +92,10 @@ def main() -> int:
             errors.append(f"{file_path}: unmatched code fences")
 
     # All numbered lesson dirs must have README.md
-    for i in range(1, 11):
-        errors.extend(
-            f"{d}: missing README.md"
-            for d in Path().glob(f"{i:02d}-*")
-            if d.is_dir() and not (d / "README.md").exists()
-        )
+    expected_prefixes = {f"{i:02d}" for i in range(1, 11)}
+    for d in Path().iterdir():
+        if d.is_dir() and d.name[:2] in expected_prefixes and not (d / "README.md").exists():
+            errors.append(f"{d}: missing README.md")
 
     if errors:
         print("❌ Cross-reference errors:")
@@ -104,7 +103,7 @@ def main() -> int:
             print(f"  - {e}")
         return 1
 
-    md_count = sum(1 for _ in iter_md_files())
+    md_count = len(md_files)
     print(f"✅ All cross-references valid ({md_count} files checked)")
     return 0
 

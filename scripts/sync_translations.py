@@ -32,24 +32,25 @@ def check_translation_status(
         root_path = Path(__file__).parent.parent
 
     # Get all English markdown files (excluding vi/ directory)
+    vi_dir = root_path / "vi"
     en_files = [
         f
         for f in root_path.rglob("*.md")
-        if "vi/" not in str(f) and ".claude" not in str(f)
+        if "vi" not in f.relative_to(root_path).parts
+        and ".claude" not in f.relative_to(root_path).parts
     ]
 
-    # Get all Vietnamese markdown files
-    vi_dir = root_path / "vi"
-    vi_files = list(vi_dir.rglob("*.md")) if vi_dir.exists() else []
+    # Get all Vietnamese markdown files (as a set for fast lookup)
+    vi_files = set(vi_dir.rglob("*.md")) if vi_dir.exists() else set()
 
-    # Build modification time mapping
+    # Build modification time mapping for English files only;
+    # Vietnamese files are stat'd lazily when matched
     en_mtime = {f: f.stat().st_mtime for f in en_files}
-    vi_mtime = {f: f.stat().st_mtime for f in vi_files}
 
     outdated = []
     not_translated = []
 
-    for en_file, en_time in sorted(en_mtime.items()):
+    for en_file, en_time in en_mtime.items():
         # Find corresponding Vietnamese file
         try:
             rel_path = en_file.relative_to(root_path)
@@ -61,8 +62,8 @@ def check_translation_status(
 
         vi_file = root_path / "vi" / rel_path
 
-        if vi_file in vi_mtime:
-            vi_time = vi_mtime[vi_file]
+        if vi_file in vi_files:
+            vi_time = vi_file.stat().st_mtime
             if en_time > vi_time:
                 outdated.append(
                     {

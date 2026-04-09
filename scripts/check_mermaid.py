@@ -46,13 +46,15 @@ def main() -> int:
             content = file_path.read_text()
             blocks = re.findall(r"```mermaid\n(.*?)```", content, re.DOTALL)
             for i, block in enumerate(blocks):
-                with tempfile.NamedTemporaryFile(
-                    suffix=".mmd", mode="w", delete=False
-                ) as tmp:
-                    tmp.write(block)
-                    tmp_path = tmp.name
-                out_path = str(Path(tmp_path).with_suffix(".svg"))
+                tmp_path = None
+                out_path = None
                 try:
+                    with tempfile.NamedTemporaryFile(
+                        suffix=".mmd", mode="w", delete=False
+                    ) as tmp:
+                        tmp.write(block)
+                        tmp_path = tmp.name
+                    out_path = str(Path(tmp_path).with_suffix(".svg"))
                     result = subprocess.run(  # nosec B603 B607
                         ["mmdc", "-i", tmp_path, "-o", out_path, *extra_args],
                         capture_output=True,
@@ -66,8 +68,10 @@ def main() -> int:
                     else:
                         checked += 1
                 finally:
-                    Path(tmp_path).unlink(missing_ok=True)
-                    Path(out_path).unlink(missing_ok=True)
+                    if tmp_path:
+                        Path(tmp_path).unlink(missing_ok=True)
+                    if out_path:
+                        Path(out_path).unlink(missing_ok=True)
     finally:
         if puppeteer_config_path:
             Path(puppeteer_config_path).unlink(missing_ok=True)

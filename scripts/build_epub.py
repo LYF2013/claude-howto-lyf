@@ -50,6 +50,7 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -227,8 +228,7 @@ def validate_inputs(config: EPUBConfig, logger: logging.Logger) -> None:
         )
 
     # Verify at least some markdown files exist
-    md_files = list(config.root_path.glob("**/*.md"))
-    if not md_files:
+    if next(config.root_path.glob("**/*.md"), None) is None:
         errors.append(f"No markdown files found in {config.root_path}")
 
     if errors:
@@ -266,8 +266,8 @@ class MermaidRenderer:
 
     def _resolve_mmdc(self) -> str:
         """Resolve the mmdc binary path, raising if not found."""
-        mmdc = shutil.which(self.config.mmdc_path) or self.config.mmdc_path
-        if not shutil.which(mmdc):
+        mmdc = shutil.which(self.config.mmdc_path)
+        if not mmdc:
             raise MermaidRenderError(
                 f"mmdc not found at '{self.config.mmdc_path}'. "
                 "Install it with: npm install -g @mermaid-js/mermaid-cli"
@@ -322,8 +322,7 @@ class MermaidRenderer:
 
             png_bytes = output_file.read_bytes()
 
-        self.state.mermaid_counter += 1
-        img_name = f"mermaid_{self.state.mermaid_counter}.png"
+        img_name = f"mermaid_{index}.png"
         entry = (png_bytes, img_name)
         self.state.mermaid_cache[cache_key] = entry
         self.logger.info(f"Rendered diagram {index} -> {img_name}")
@@ -332,16 +331,37 @@ class MermaidRenderer:
     def render_all(
         self, diagrams: list[tuple[int, str]]
     ) -> dict[str, tuple[bytes, str]]:
-        """Render all Mermaid diagrams using local mmdc."""
+        """Render all Mermaid diagrams using local mmdc (concurrently)."""
         mmdc = self._resolve_mmdc()
         results: dict[str, tuple[bytes, str]] = {}
 
         self.logger.info(f"Rendering {len(diagrams)} Mermaid diagrams locally...")
+
+        # Prepare sanitized codes upfront, deduplicating by cache key
+        seen_keys: set[str] = set()
+        unique_items: list[tuple[int, str]] = []
         for idx, code in diagrams:
             sanitized = sanitize_mermaid(code)
             cache_key = sanitized.strip()
-            data = self._render_one(mmdc, sanitized, idx)
-            results[cache_key] = data
+            if cache_key not in seen_keys:
+                seen_keys.add(cache_key)
+                unique_items.append((idx, sanitized))
+
+        # Render concurrently with up to 4 workers
+        max_workers = min(4, len(unique_items)) if unique_items else 1
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(self._render_one, mmdc, sanitized, idx): (
+                    idx,
+                    sanitized,
+                )
+                for idx, sanitized in unique_items
+            }
+            for future in as_completed(futures):
+                idx, sanitized = futures[future]
+                data = future.result()  # propagate exceptions
+                cache_key = sanitized.strip()
+                results[cache_key] = data
 
         self.logger.info(
             f"Successfully rendered {len(results)} unique diagrams ({len(diagrams)} total blocks)"
@@ -350,9 +370,18 @@ class MermaidRenderer:
 
 
 def extract_all_mermaid_blocks(
-    md_files: list[tuple[Path, str]], logger: logging.Logger
+    md_files: list[tuple[Path, str]],
+    logger: logging.Logger,
+    content_cache: dict[Path, str] | None = None,
 ) -> list[tuple[int, str]]:
-    """Extract all unique Mermaid code blocks from markdown files."""
+    """Extract all unique Mermaid code blocks from markdown files.
+
+    Args:
+        md_files: List of (file_path, title) tuples.
+        logger: Logger instance.
+        content_cache: If provided, file contents are read once and stored here
+            so callers can reuse them without re-reading from disk.
+    """
     pattern = r"```mermaid\n(.*?)```"
     seen: set[str] = set()
     diagrams: list[tuple[int, str]] = []
@@ -360,7 +389,12 @@ def extract_all_mermaid_blocks(
 
     for file_path, _ in md_files:
         try:
-            content = file_path.read_text(encoding="utf-8")
+            if content_cache is not None and file_path in content_cache:
+                content = content_cache[file_path]
+            else:
+                content = file_path.read_text(encoding="utf-8")
+                if content_cache is not None:
+                    content_cache[file_path] = content
             for match in re.finditer(pattern, content, flags=re.DOTALL):
                 code = match.group(1).strip()
                 if code not in seen:
@@ -688,7 +722,7 @@ def handle_svg_image(
 
     # Check cache for the assigned image name
     if svg_key in state.svg_cache:
-        _, img_name = state.svg_cache[svg_key]
+        svg_data, img_name = state.svg_cache[svg_key]
     else:
         svg_data = svg_path.read_bytes()
         state.svg_counter += 1
@@ -697,7 +731,6 @@ def handle_svg_image(
 
     # Add image to book once
     if img_name not in state.svg_added_to_book:
-        svg_data, _ = state.svg_cache[svg_key]
         img_item = epub.EpubItem(
             uid=img_name.replace(".", "_"),
             file_name=f"images/{img_name}",
@@ -748,11 +781,9 @@ def process_mermaid_blocks(
 
 
 def convert_internal_links(
-    html_content: str, current_file: Path, root_path: Path, state: BuildState
-) -> str:
-    """Convert markdown links to internal EPUB chapter links."""
-    soup = BeautifulSoup(html_content, "html.parser")
-
+    soup: BeautifulSoup, current_file: Path, root_path: Path, state: BuildState
+) -> None:
+    """Convert markdown links to internal EPUB chapter links (modifies soup in place)."""
     for link in soup.find_all("a"):
         href = link.get("href", "")
         if not href or href.startswith(("http://", "https://", "mailto:", "#")):
@@ -790,8 +821,6 @@ def convert_internal_links(
                     link["href"] = state.path_to_chapter[path] + anchor
                     break
 
-    return str(soup)
-
 
 def md_to_html(
     md_content: str,
@@ -823,7 +852,7 @@ def md_to_html(
         ],
     )
 
-    # Embed SVG images as EPUB resources (using <img> tags, not <object>)
+    # Embed SVG images and convert internal links in a single parse pass
     soup = BeautifulSoup(html_content, "html.parser")
     chapter_dir = current_file.parent
 
@@ -848,12 +877,10 @@ def md_to_html(
         )
         img.replace_with(BeautifulSoup(converted, "html.parser"))
 
-    html_content = str(soup)
+    # Convert internal links to EPUB chapter references (in-place on same soup)
+    convert_internal_links(soup, current_file, root_path, state)
 
-    # Convert internal links to EPUB chapter references
-    html_content = convert_internal_links(html_content, current_file, root_path, state)
-
-    return html_content
+    return str(soup)
 
 
 # =============================================================================
@@ -923,7 +950,8 @@ def build_epub_async(
     # Extract and render all Mermaid diagrams locally
     logger.info("Extracting Mermaid diagrams...")
     md_files = [(ch.file_path, ch.file_title) for ch in chapter_infos]
-    all_diagrams = extract_all_mermaid_blocks(md_files, logger)
+    content_cache: dict[Path, str] = {}
+    all_diagrams = extract_all_mermaid_blocks(md_files, logger, content_cache)
 
     if all_diagrams:
         renderer = MermaidRenderer(config, state, logger)
@@ -939,7 +967,10 @@ def build_epub_async(
 
     for chapter_info in chapter_infos:
         try:
-            content = chapter_info.file_path.read_text(encoding="utf-8")
+            if chapter_info.file_path in content_cache:
+                content = content_cache[chapter_info.file_path]
+            else:
+                content = chapter_info.file_path.read_text(encoding="utf-8")
         except UnicodeDecodeError as e:
             logger.error(f"Failed to read {chapter_info.file_path}: {e}")
             raise ValidationError(
@@ -976,9 +1007,9 @@ def build_epub_async(
             if current_folder is not None:
                 # Finish previous folder
                 toc.append(
-                    (epub.Section(current_folder), current_folder_chapters.copy())
+                    (epub.Section(current_folder), current_folder_chapters)
                 )
-                current_folder_chapters.clear()
+                current_folder_chapters = []
                 current_folder = None
             toc.append(chapter)
         else:
@@ -987,9 +1018,9 @@ def build_epub_async(
                 if current_folder is not None:
                     # Finish previous folder
                     toc.append(
-                        (epub.Section(current_folder), current_folder_chapters.copy())
+                        (epub.Section(current_folder), current_folder_chapters)
                     )
-                    current_folder_chapters.clear()
+                    current_folder_chapters = []
                 current_folder = chapter_info.folder_name
             current_folder_chapters.append(chapter)
 
